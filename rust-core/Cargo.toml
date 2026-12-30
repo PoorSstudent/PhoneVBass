@@ -1,6 +1,6 @@
 [package]
 name = "phone_vbass"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 edition = "2021"
 license = "MIT"
 description = "PhoneVBass low-latency smartphone SLS virtual bass, 15-band EQ, and micro-speaker guard"

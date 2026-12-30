@@ -155,24 +155,50 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = VbStrings.globalServiceTitle(en),
-                        color = VbColors.Text,
-                        fontSize = 16.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = VbStrings.globalServiceTitle(en),
+                            color = VbColors.Text,
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (uiState.capturing) {
+                            VbBadge(
+                                text = if (uiState.exclusiveLoopbackActive) {
+                                    VbStrings.exclusiveBadge(en)
+                                } else {
+                                    VbStrings.fallbackBadge(en)
+                                },
+                                textColor = if (uiState.exclusiveLoopbackActive) VbColors.Green else VbColors.Accent,
+                                backgroundColor = if (uiState.exclusiveLoopbackActive) VbColors.GreenBg else VbColors.AccentSoft,
+                                borderColor = if (uiState.exclusiveLoopbackActive) VbColors.GreenBorder else VbColors.AccentBorder,
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (uiState.capturing) {
-                            VbStrings.globalServiceOn(
-                                en,
-                                uiState.activeSessionsCount,
-                                uiState.mutedSessionsCount,
-                            )
-                        } else {
-                            VbStrings.globalServiceOff(en)
+                        text = when {
+                            uiState.capturing && uiState.exclusiveLoopbackActive ->
+                                VbStrings.globalServiceExclusiveOn(en)
+                            uiState.capturing ->
+                                VbStrings.globalServiceOn(
+                                    en,
+                                    uiState.activeSessionsCount,
+                                    uiState.mutedSessionsCount,
+                                )
+                            uiState.shizukuGranted ->
+                                VbStrings.globalServiceExclusiveOff(en)
+                            else ->
+                                VbStrings.globalServiceOff(en)
                         },
-                        color = VbColors.TextMuted,
+                        color = if (uiState.capturing && uiState.exclusiveLoopbackActive) {
+                            VbColors.Green
+                        } else {
+                            VbColors.TextMuted
+                        },
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                     )
@@ -186,7 +212,11 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = VbStrings.capturePrivacySleepNote(en),
+                text = if (uiState.exclusiveLoopbackActive || uiState.shizukuGranted) {
+                    VbStrings.exclusiveSleepNote(en)
+                } else {
+                    VbStrings.capturePrivacySleepNote(en)
+                },
                 color = VbColors.TextSubtle,
                 fontSize = 10.5.sp,
                 lineHeight = 14.5.sp,

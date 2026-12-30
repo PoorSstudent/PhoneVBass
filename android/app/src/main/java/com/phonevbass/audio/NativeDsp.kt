@@ -16,16 +16,29 @@ object NativeDsp {
         private set
 
     init {
-        try {
-            System.loadLibrary("phone_vbass")
+        ensureLoaded()
+    }
+
+    @Synchronized
+    fun ensureLoaded(explicitSoPath: String? = null): Boolean {
+        if (isLoaded) return true
+        return try {
+            if (!explicitSoPath.isNullOrBlank()) {
+                System.load(explicitSoPath)
+            } else {
+                System.loadLibrary("phone_vbass")
+            }
             isLoaded = true
             loadError = null
+            true
         } catch (t: UnsatisfiedLinkError) {
             isLoaded = false
             loadError = t.message ?: t.javaClass.simpleName
+            false
         } catch (t: SecurityException) {
             isLoaded = false
             loadError = t.message ?: t.javaClass.simpleName
+            false
         }
     }
 

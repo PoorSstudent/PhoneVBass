@@ -187,7 +187,8 @@ class SessionMuter(private val context: Context) {
      * (reflection first, falling back to event-triggered `dumpsys audio` only if needed).
      */
     fun syncSessions(configsSnapshot: List<AudioPlaybackConfiguration>? = null): SyncResult {
-        val discovered = discoverSessions(configsSnapshot)
+        val t0Ns = System.nanoTime()
+        val (discovered, source) = discoverSessions(configsSnapshot)
         val eligible = discovered.filter { session ->
             session.uid != myUid &&
                 session.sessionId > 0 &&
@@ -293,10 +294,11 @@ class SessionMuter(private val context: Context) {
         }
 
         shouldDiscardAll.forEach { releaseHookSafely(it) }
+        val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
         val syncSummary = "$startedCount:$mutedCount:$multichannelActive"
-        if (syncSummary != lastSyncSummary) {
+        if (syncSummary != lastSyncSummary || elapsedMs >= SLOW_SYNC_LOG_MS) {
             lastSyncSummary = syncSummary
-            logInfo("Sync summary: active=$startedCount muted=$mutedCount multiCh=$multichannelActive")
+            logInfo("Sync took ${elapsedMs} ms via $source, active=$startedCount, muted=$mutedCount, multiCh=$multichannelActive")
         }
         return SyncResult(
             activeSessionsCount = startedCount,
@@ -345,7 +347,7 @@ class SessionMuter(private val context: Context) {
         return false
     }
 
-    private fun discoverSessions(configsSnapshot: List<AudioPlaybackConfiguration>?): List<DiscoveredSession> {
+    private fun discoverSessions(configsSnapshot: List<AudioPlaybackConfiguration>?): Pair<List<DiscoveredSession>, String> {
         val configs = configsSnapshot ?: try {
             audioManager.activePlaybackConfigurations
         } catch (_: Throwable) {
@@ -353,21 +355,23 @@ class SessionMuter(private val context: Context) {
         }
 
         val reflected = tryDiscoverViaReflection(configs)
-        return resolveSessionsWithFallback(reflected) {
-            val dump = ShizukuBridge.dumpAudioBestEffort(appContext)
-            if (dump.isNullOrEmpty()) {
+        var usedSource = "reflection"
+        val sessions = resolveSessionsWithFallback(reflected) {
+            val res = ShizukuBridge.dumpAudioWithSource(appContext)
+            usedSource = res.source
+            if (res.text == null) {
                 logWarn("dumpsys audio unavailable; cannot resolve anonymized playback sessions")
             }
-            dump
-        }.also { sessions ->
-            if (reflected == null) {
-                val summary = "${sessions.size}:${sessions.count { it.isStarted }}:${sessions.joinToString(",") { "${it.sessionId}/${it.channelCount}" }}"
-                if (summary != lastDumpsysSummary) {
-                    lastDumpsysSummary = summary
-                    logInfo("Discovered via dumpsys audio: ${sessions.size} session(s), started=${sessions.count { it.isStarted }}, maxCh=${sessions.maxOfOrNull { it.channelCount } ?: 0}")
-                }
+            res.text
+        }
+        if (reflected == null) {
+            val summary = "$usedSource:${sessions.size}:${sessions.count { it.isStarted }}:${sessions.joinToString(",") { "${it.sessionId}/${it.channelCount}" }}"
+            if (summary != lastDumpsysSummary) {
+                lastDumpsysSummary = summary
+                logInfo("Discovered via $usedSource: ${sessions.size} session(s), started=${sessions.count { it.isStarted }}, maxCh=${sessions.maxOfOrNull { it.channelCount } ?: 0}")
             }
         }
+        return sessions to usedSource
     }
 
     /**
@@ -400,7 +404,9 @@ class SessionMuter(private val context: Context) {
                     usageName = usageName,
                     channelCount = channelCountFromMask(chMask!!),
                     isStarted = validState == PLAYER_STATE_STARTED,
-                    preAttach = validState == PLAYER_STATE_STARTED || validState == PLAYER_STATE_PAUSED
+                    preAttach = validState == PLAYER_STATE_STARTED ||
+                        validState == PLAYER_STATE_PAUSED ||
+                        validState == PLAYER_STATE_IDLE
                 )
             )
         }
@@ -442,7 +448,7 @@ class SessionMuter(private val context: Context) {
         val priorities = intArrayOf(Int.MAX_VALUE, 0)
         for ((chCount, useLimiter) in attempts) {
             val builder = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
                 chCount,
                 false, 0,
                 false, 0,
@@ -539,8 +545,10 @@ class SessionMuter(private val context: Context) {
         private const val TAG = "SessionMuter"
         private const val MAX_CHANNEL_COUNT = 12
         private const val MUTE_GAIN_DB = -100.0f
-        private const val MAX_MISSED_EVENTS = 2
+        private const val MAX_MISSED_EVENTS = 3
+        private const val SLOW_SYNC_LOG_MS = 50L
         private const val PLAYER_STATE_UNKNOWN = -1
+        private const val PLAYER_STATE_IDLE = 1
         private const val PLAYER_STATE_STARTED = 2
         private const val PLAYER_STATE_PAUSED = 3
         private const val PLAYER_STATE_STOPPED = 4
@@ -625,7 +633,7 @@ class SessionMuter(private val context: Context) {
                 val channelMask = maskHex?.toIntOrNull(16) ?: 0
                 val chCount = channelCountFromMask(channelMask)
                 val isStarted = state == "started"
-                val preAttach = state == "started" || state == "paused"
+                val preAttach = state == "started" || state == "paused" || state == "idle"
 
                 val existing = sessionsById[sessionId]
                 if (existing == null) {

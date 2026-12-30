@@ -27,7 +27,7 @@ use dsp::{
 use eq15::{Eq15AndTone, EQ_BANDS};
 
 pub const ENGINE_VERSION_C: &[u8] =
-    b"PhoneVBass-DSP 0.1.3-alpha (v0.2.4 + Track2 Hybrid_O_N3 + Phone SLS)\0";
+    b"PhoneVBass-DSP 0.1.4-alpha (v0.2.4 + Track2 Hybrid_O_N3 + Phone SLS)\0";
 const SILENCE_THRESH: f64 = 1e-6; // -120 dBFS true-silence fast-path threshold
 const DEFAULT_PROTECT_DB: f64 = -5.0; // SLS 0.85 Xmax hard-wall default
 

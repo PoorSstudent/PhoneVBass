@@ -1,10 +1,21 @@
 # Keep JNI native bridge methods intact for libphone_vbass.so symbol lookup
 -keep class com.phonevbass.audio.NativeDsp { *; }
 
-# Keep Shizuku UserService stub & pure-Kotlin Binder interface
+# Keep Shizuku UserService stubs & pure-Kotlin Binder interfaces
 -keep class com.phonevbass.audio.SessionDumpUserService { *; }
 -keep class com.phonevbass.audio.ISessionDumpService { *; }
 -keep class com.phonevbass.audio.ISessionDumpService$* { *; }
+-keep class com.phonevbass.audio.AudioPolicyUserService {
+    public <init>(android.content.Context);
+    public <init>();
+    *;
+}
+-keep class com.phonevbass.audio.AudioPolicyUserService$* { *; }
+-keep class com.phonevbass.audio.IAudioPolicyEngine { *; }
+-keep class com.phonevbass.audio.IAudioPolicyEngine$* { *; }
+-keep class com.phonevbass.audio.AudioLoopMath { *; }
+-keep class com.phonevbass.model.PresetStore { *; }
+-keep class com.phonevbass.model.DspConfig { *; }
 
 # Keep Shizuku API, provider, and binder IPC classes
 -keep class rikka.shizuku.** { *; }

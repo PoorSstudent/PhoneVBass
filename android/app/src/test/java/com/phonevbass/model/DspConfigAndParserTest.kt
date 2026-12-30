@@ -1,7 +1,10 @@
 package com.phonevbass.model
 
+import com.phonevbass.audio.AudioDumpExtractor
 import com.phonevbass.audio.AudioLoopMath
 import com.phonevbass.audio.SessionMuter
+import java.io.BufferedReader
+import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
@@ -80,7 +83,7 @@ class DspConfigAndParserTest {
         """.trimIndent()
 
         val parsed = SessionMuter.parseDumpsysAudio(sampleDump)
-        // Session 10289 (12-ch 0x2d63f), Session 202 (idle, preAttach=false), Session 315 (2-ch started).
+        // Session 10289 (12-ch 0x2d63f), Session 202 (idle, preAttach=true, isStarted=false), Session 315 (2-ch started).
         // Stopped (400) and sessionId:0 are ignored.
         assertEquals(3, parsed.size)
 
@@ -92,7 +95,7 @@ class DspConfigAndParserTest {
 
         val idle = parsed.first { it.sessionId == 202 }
         assertFalse(idle.isStarted)
-        assertFalse(idle.preAttach)
+        assertTrue(idle.preAttach)
 
         val game = parsed.first { it.sessionId == 315 }
         assertEquals(10222, game.uid)
@@ -168,5 +171,73 @@ class DspConfigAndParserTest {
         assertEquals(0.5f, buf.get(48 * 2), 1e-5f)
         assertEquals(0.5f, buf.get(48 * 2 + 1), 1e-5f)
         assertEquals(95f / 96f, buf.get(95 * 2), 1e-5f)
+    }
+
+    @Test
+    fun idlePreAttachAndStreamingSectionExtractorMatchFullDump() {
+        val fullDump = """
+            AudioService dump:
+            PlaybackActivityMonitor dump time: 22:00:01
+              players:
+              AudioPlaybackConfiguration piid:201 type:android.media.AudioTrack u/pid:10401/8001 state:idle attr:AudioAttributes: usage=USAGE_MEDIA content=CONTENT_TYPE_MOVIE sessionId:501 FormatInfo{isSpatialized=false, channelMask=0x3, sampleRate=48000}
+              AudioPlaybackConfiguration piid:202 type:android.media.AudioTrack u/pid:10401/8002 state:started attr:AudioAttributes: usage=USAGE_MEDIA content=CONTENT_TYPE_MOVIE sessionId:502 FormatInfo{isSpatialized=false, channelMask=0x3f, sampleRate=48000}
+              ducked players piids:
+              faded out players piids:
+            Audio event log: playback activity as reported through PlayerBase
+            12-30 22:00:00:001 new player piid:999
+            RecordActivityMonitor dump time: 22:00:01
+            Spatializer:
+              mState: 1
+            Stream volumes (device: speaker)
+        """.trimIndent()
+
+        val extracted = AudioDumpExtractor.readPlaybackConfigLines(BufferedReader(StringReader(fullDump)))
+        val fromFull = SessionMuter.parseDumpsysAudio(fullDump)
+        val fromStream = SessionMuter.parseDumpsysAudio(extracted)
+        assertEquals(fromFull, fromStream)
+        assertEquals(2, fromStream.size)
+
+        val idle = fromStream.first { it.sessionId == 501 }
+        assertFalse(idle.isStarted)
+        assertTrue(idle.preAttach)
+        assertEquals(2, idle.channelCount)
+
+        val active = fromStream.first { it.sessionId == 502 }
+        assertTrue(active.isStarted)
+        assertTrue(active.preAttach)
+        assertEquals(6, active.channelCount)
+    }
+
+    @Test
+    fun presetStoreJsonRoundTripMatchesAcrossBinderIpc() {
+        val original = DspConfig(
+            masterEnabled = true,
+            vbassEnabled = false,
+            bassPct = 72.5f,
+            toneBassDb = 2.0f,
+            toneMidDb = -1.5f,
+            toneTrebleDb = 3.25f,
+            cutoffHz = 185f,
+            boxF0Hz = 480f,
+            warmthPct = 65f,
+            isoAdptPct = 40f,
+            protectDb = -6.5f,
+            oemCompatMode = true,
+            asymMode = 2,
+            asymHpfHz = 220f,
+            eqEnabled = true,
+            eqPreampDb = -2.5f,
+            eqBandsDb = List(15) { i -> (i - 7) * 1.5f },
+            excludedPackages = setOf("com.example.game", "com.example.call"),
+            englishUi = true
+        )
+
+        val json = PresetStore.toJsonString(original)
+        val decoded = PresetStore.fromJsonString(json)
+        assertEquals(original, decoded)
+
+        // Malformed or empty JSON safely falls back to defaults.
+        assertEquals(DspConfig(), PresetStore.fromJsonString(""))
+        assertEquals(DspConfig(), PresetStore.fromJsonString("not-json"))
     }
 }

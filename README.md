@@ -4,7 +4,7 @@
 
 **Rootless system-wide virtual bass & 15-band graphic EQ for Android 10+ — zero-dependency pure-Rust `f64` DSP core with a minimalist Jetpack Compose UI, tuned for phone super-linear speakers (SLS) and near-idle battery drain.**
 
-> **当前状态 / Status：`0.1.3-alpha`** — 早期版本持续迭代中（`minSdk 29` / Android 10+，`arm64-v8a` & `x86_64`，`16 KB` 页面对齐，R8 精简安装包约 `2.9 MB`）。
+> **当前状态 / Status：`0.2.0-alpha`** — 早期版本持续迭代中（`minSdk 29` / Android 10+，`arm64-v8a` & `x86_64`，`16 KB` 页面对齐，R8 精简安装包约 `2.9 MB`；内置 `PhoneVBass-DSP 0.1.4-alpha`）。
 
 ---
 
@@ -44,10 +44,10 @@ PhoneVBass 与桌面端项目共享同一套纯 Rust 心理声学算法血统，
 - **20 秒手机下潜扫频校准**：反向对数滑块（`400 → 80 Hz`）播放纯净正弦波，停在扬声器刚好清晰发声的位置即可一键自动设置 `Cutoff` 与等比例 `BoxF0`，不改动你的音色和 EQ。
 - **15 段 ISO 266 图形均衡器（`25 Hz – 16 kHz`）**：`±15 dB` 增益与 `±12 dB` 前级增益、支持手指在频响曲线上直接拖绘（虚线实时叠加首页 `±4 dB` 音色）、15 路触控竖向推子（双击归零），并支持复制/粘贴导入或导出电脑端 **Equalizer APO `GraphicEQ:`** 字符串（自动按对数频率插值兼容 31 段曲线）。
 
-### 3. 免 Root 全局音频架构与超低功耗设计
+### 3. 免 Root 双模音频架构与超低功耗设计
 
-- **双层防回授全局捕获**：基于 `MediaProjection` + `AudioPlaybackCaptureConfiguration`（强制 `.excludeUid(Process.myUid())`）读取内部音频，同时输出端 `AudioTrack` 设置 `ALLOW_CAPTURE_BY_NONE`；**绝不录制任何屏幕画面**。
-- **事件驱动 `SessionMuter`（0 秒衔接 & 多声道静音）**：通过 `AudioManager.registerAudioPlaybackCallback` 监听播放变化（无高频轮询），优先反射解析，并在系统匿名化 `uid=0 / sessionId=0` 时按事件回退到 `dumpsys audio`；对 `2–12` 声道（含全景声下混）媒体会话挂载 `DynamicsProcessing(-100 dB)` 并在 `paused` 状态预挂载保持，停止/排除/旁路时立即释放恢复原声。
+- **首选：Shizuku `AudioPolicy` 独占纯回环模式（`ROUTE_FLAG_LOOP_BACK`，`0 ms` 延迟 & 免录屏）**：当 Shizuku 已授权时，通过 `UserService`（`com.android.shell` 上下文）注册纯回环 `AudioMix`（仅 `ROUTE_FLAG_LOOP_BACK = 0x2`，不含 `ROUTE_FLAG_RENDER`），严格排除自身与排除名单 UID 后直接接管媒体/游戏音频流并从同进程低延迟 `AudioTrack` 直出——**无录屏弹窗、刷短视频 `0 ms` 零延迟生效、支持所有 App**；旁路或 App 异常退出时通过 `deathToken.linkToDeath` 立即注销 `AudioPolicy`，绝不留静音。
+- **备选：`MediaProjection` + `SessionMuter` 兼容内录模式**：未授权 Shizuku 或 ROM 不支持独占路由时自动无缝回退。强制 `.excludeUid(Process.myUid())` 与 `ALLOW_CAPTURE_BY_NONE` 双层防回授（**绝不录制任何画面**）；事件驱动 `SessionMuter` 通过 `AudioManager.registerAudioPlaybackCallback`（`URGENT_AUDIO` 同步线程）监听播放变化，并在系统匿名化 `uid=0 / sessionId=0` 时走直连 `IBinder.dump()` 或流式早停 `dumpsys audio` 快速发现，对 `2–12` 声道会话挂载 `DynamicsProcessing(-100 dB)`（`VARIANT_FAVOR_TIME_RESOLUTION`）并在 `idle`/`paused` 阶段预挂载保持。
 - **零拷贝实时管线与预填充防爆音**：单一 `512` 帧（`10.67 ms`、`93.75` 次/秒）`DirectByteBuffer` JNI 零拷贝处理（`AudioRecord` / `AudioTrack` 均为 `4096` 帧缓冲），启动与唤醒前执行 `32 ms` 预填充与循环完整写入，配合 `2 ms` 淡入 / `5 ms` 淡出及低延迟 `FAST` 通道直出。
 - **深度硬件休眠**：连续 `2.0 s` 静音（`< -100 dBFS`）后自动 `pause() + flush()` 释放输出硬件放大器并跳过 JNI/DSP 运算（Rust 内部另设 `100 ms` 真静音快速通路）；一旦回调报告 `STARTED` 或捕获到首个非静音采样即刻唤醒。退到后台时停止 UI 遥测刷新（`0` 后台唤醒）。
 
@@ -57,21 +57,20 @@ PhoneVBass 与桌面端项目共享同一套纯 Rust 心理声学算法血统，
 
 **PhoneVBass** brings the pure-Rust (`f64`, zero external crates) psychoacoustic engine of **[LaptopVBass-Core](https://github.com/PoorSstudent/LaptopVBass-Core)** to Android 10+ phones **without root**.
 
-- **DSP (`0.1.3-alpha`)**: Fixed `11.00 ms` latency (`528` samples @ `48 kHz`), `v0.2.4` core + **Track 2 `Hybrid_O_N3` (`O_EcoBalanced + N3`)** power-saving tuning (`O1` radiation-weighted harmonics, `O2` 4-anchor minimax phase LUT, `O3` dead-zone cutoffs, `O4` gated `H6` & `2.70·fc` LPF, `O5c/O6b` deficit/IMD guards, `N3` dynamic excursion centroid tilt) + phone SLS range (`80–400 Hz` / `120–1000 Hz`, `-5.0 dBFS` default protect, optional L/R earpiece HPF, `-3.0 dBTP` OEM compat mode).
+- **App `0.2.0-alpha` / DSP `0.1.4-alpha`**: Fixed `11.00 ms` latency (`528` samples @ `48 kHz`), `v0.2.4` core + **Track 2 `Hybrid_O_N3` (`O_EcoBalanced + N3`)** power-saving tuning (`O1` radiation-weighted harmonics, `O2` 4-anchor minimax phase LUT, `O3` dead-zone cutoffs, `O4` gated `H6` & `2.70·fc` LPF, `O5c/O6b` deficit/IMD guards, `N3` dynamic excursion centroid tilt) + phone SLS range (`80–400 Hz` / `120–1000 Hz`, `-5.0 dBFS` default protect, optional L/R earpiece HPF, `-3.0 dBTP` OEM compat mode).
 - **Minimalist UI**: Global toggle, `0–100%` bass strength (default `50%`, automatic `ISO 226` `60%` adaptation), `±4 dB` quick tone, `400 → 80 Hz` sweep calibration, drag-to-paint 15-band ISO 266 EQ with Equalizer APO `GraphicEQ:` import/export, live `🟢 / 🟠 / 🔴` status pill, ZH/EN toggle.
-- **Rootless & Low-Power Audio**: `AudioPlaybackCapture` + event-driven `SessionMuter` (`AudioPlaybackCallback` + anonymized-config `dumpsys audio` fallback + `2–12 ch` `DynamicsProcessing` mute held across `paused` states) + zero-copy `512`-frame `DirectByteBuffer` + `32 ms` prefill cushion + `2.0 s` silence deep sleep + foreground-only telemetry.
+- **Rootless Dual-Mode & Low-Power Audio**: **Primary Shizuku `AudioPolicy` pure loopback** (`ROUTE_FLAG_LOOP_BACK`, no screen-cast prompt, `0 ms` lag across short videos, `deathToken.linkToDeath` safety) with **automatic fallback** to `AudioPlaybackCapture` + event-driven `SessionMuter` (`URGENT_AUDIO` callback + `IBinder.dump()` / streaming discovery + `2–12 ch` `DynamicsProcessing` pre-attached across `idle`/`paused`/`started`), plus zero-copy `512`-frame `DirectByteBuffer`, `32 ms` prefill cushion, `2.0 s` silence deep sleep, and foreground-only telemetry.
 
 ---
 
 ## 使用指南：免 Root 授权步骤 / Setup Guide
 
-1. **首次开启全局开关**：点击首页主开关后，系统会弹出「屏幕共享 / 录制」授权框。该弹窗仅是 Android 免 Root 读取内部音频的官方通道（`MediaProjection`），**本应用不会录制或上传任何画面或声音**。
-2. **授权原声静音权限（二选一，避免原声与处理声叠加）**：
-   - **方式 A：Shizuku 无线授权（推荐）**：启动 Shizuku 后，在「设置 → 免 Root 全局音频设置向导」中点击「一键申请授权」。
-   - **方式 B：电脑 ADB 一次授权（重启持久生效）**：手机开启 USB 调试并连接电脑，执行一次：
-     ```bash
-     adb shell pm grant com.phonevbass android.permission.DUMP
-     ```
+1. **推荐 — 方式 A：Shizuku 独占路由模式（免录屏弹窗、`0 ms` 零延迟）**：启动 [Shizuku](https://github.com/RikkaApps/Shizuku) 后，在「设置 → 免 Root 全局音频设置向导」中点击「一键申请授权」。回到首页点击主开关即直接启动 `AudioPolicy` 纯回环路由，**无需允许屏幕共享**，支持所有 App，刷短视频即刻生效。
+2. **备选 — 方式 B：免 Shizuku 兼容内录模式（电脑 ADB 一次授权）**：手机开启 USB 调试并连接电脑，执行一次（重启持久生效）：
+   ```bash
+   adb shell pm grant com.phonevbass android.permission.DUMP
+   ```
+   未授权 Shizuku 或系统不支持独占路由时，开启主开关会自动弹出「屏幕共享 / 录制」授权框（仅是 Android 读取内部音频的官方通道，**绝不录制或上传任何画面或声音**）并自动回退至此模式。
 3. **常见 OEM 音效与日常共存提示**：
    - **系统自带音效（Dolby / OReality / DTS / Dirac 等）**：建议优先在系统声音设置中关闭以避免双重处理；若系统无法关闭，请点击首页提示条或「设置」开启 **「系统自带音效兼容模式」**（真峰值上限压至 `-3.0 dBTP`）。
    - **非对称双扬听筒保护**：若手机为「底部主扬声器 + 顶部微听筒」设计，可在「设置 → 测左声道 / 测右声道」听出听筒侧，仅对该声道启用 `195 Hz`（推荐）或 `220 Hz` 柔和高通，防止破音同时保留主扬声器低音。

@@ -482,18 +482,65 @@ fun SettingsScreen(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = String.format(
-                        Locale.US,
-                        "Sessions: %d/%d  ·  In %.1f dB  ·  Out %.1f dB  ·  GR %.1f dB",
-                        uiState.mutedSessionsCount,
-                        uiState.activeSessionsCount,
-                        uiState.inPeakDb,
-                        uiState.outPeakDb,
-                        uiState.gr4aDb,
-                    ),
+                    text = if (uiState.exclusiveLoopbackActive) {
+                        String.format(
+                            Locale.US,
+                            "Exclusive Loopback  ·  In %.1f dB  ·  Out %.1f dB  ·  GR %.1f dB",
+                            uiState.inPeakDb,
+                            uiState.outPeakDb,
+                            uiState.gr4aDb,
+                        )
+                    } else {
+                        String.format(
+                            Locale.US,
+                            "Sessions: %d/%d  ·  In %.1f dB  ·  Out %.1f dB  ·  GR %.1f dB",
+                            uiState.mutedSessionsCount,
+                            uiState.activeSessionsCount,
+                            uiState.inPeakDb,
+                            uiState.outPeakDb,
+                            uiState.gr4aDb,
+                        )
+                    },
                     color = VbColors.TextSubtle,
                     fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Two-Tier Routing Mode Overview
+            VbSubtlePanel(
+                borderColor = if (uiState.shizukuGranted) VbColors.GreenBorder else VbColors.AccentBorder,
+            ) {
+                Text(
+                    text = VbStrings.setupTier1Title(en),
+                    color = if (uiState.shizukuGranted) VbColors.Green else VbColors.Accent,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = VbStrings.setupTier1Body(en),
+                    color = VbColors.TextMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(thickness = 1.dp, color = VbColors.Border)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = VbStrings.setupTier2Title(en),
+                    color = VbColors.Text,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = VbStrings.setupTier2Body(en),
+                    color = VbColors.TextMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
                 )
             }
 

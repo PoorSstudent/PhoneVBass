@@ -12,8 +12,8 @@ android {
         applicationId = "com.phonevbass"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3-alpha"
+        versionCode = 6
+        versionName = "0.2.0-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

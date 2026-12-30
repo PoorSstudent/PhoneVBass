@@ -94,7 +94,9 @@ private fun PhoneVBassApp(activity: ComponentActivity) {
         mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val fallbackPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
         val recordGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
@@ -106,15 +108,23 @@ private fun PhoneVBassApp(activity: ComponentActivity) {
             launchMediaProjection()
         } else {
             val msg = if (config.englishUi) {
-                "Audio capture permission (RECORD_AUDIO) is required to process system audio"
+                "Audio capture permission (RECORD_AUDIO) is required for fallback capture mode"
             } else {
-                "需要授予录音权限（仅用于全局内录处理）才能启动 PhoneVBass"
+                "兼容内录模式需要授予录音权限（仅用于全局内录处理）"
             }
             Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
         }
     }
 
-    val requestStartCapture = {
+    val notificationOnlyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        val action = pendingAction
+        pendingAction = null
+        action?.invoke()
+    }
+
+    val startFallbackCapture = {
         val missing = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(
                 activity,
@@ -132,9 +142,33 @@ private fun PhoneVBassApp(activity: ComponentActivity) {
             missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
+            fallbackPermissionLauncher.launch(missing.toTypedArray())
         } else {
             launchMediaProjection()
+        }
+    }
+
+    val requestStartCapture = {
+        if (AudioEngineController.canStartExclusiveLoopback()) {
+            val startExclusive = {
+                AudioEngineController.startExclusiveLoopback(activity.applicationContext) {
+                    // Fallback transparently only if the ROM rejects AudioPolicy loopback.
+                    startFallbackCapture()
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    activity,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingAction = startExclusive
+                notificationOnlyLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                startExclusive()
+            }
+        } else {
+            startFallbackCapture()
         }
     }
 

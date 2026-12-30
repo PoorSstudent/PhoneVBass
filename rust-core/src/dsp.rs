@@ -2555,7 +2555,7 @@ impl DspEngine {
                         + hw_sqrt_nonneg(self.n3_h_spl_w0[2] * g4)
                         + hw_sqrt_nonneg(self.n3_h_spl_w0[3] * g5);
                     let r_s = self.n3_s0 / s_new.max(1e-18);
-                    let kappa = (r_s * r_s).clamp(0.65, 1.05);
+                    let kappa = (r_s * r_s).clamp(0.30, 1.05);
                     self.n3_g = [kappa, g3 * kappa, g4 * kappa, g5 * kappa];
                 }
             }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.phonevbass.model.DspConfig
@@ -49,6 +51,14 @@ object AudioEngineController {
     @Volatile
     private var lastErrorEn: String? = null
 
+    @Volatile
+    private var lastExclusiveError: String? = null
+
+    @Volatile
+    private var pendingFallbackToMediaProjection: (() -> Unit)? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
@@ -64,10 +74,10 @@ object AudioEngineController {
             try {
                 NativeDsp.nativeGetVersion()
             } catch (_: Throwable) {
-                "0.1.3-alpha (JNI err)"
+                "0.2.0-alpha (JNI err)"
             }
         } else {
-            "0.1.3-alpha (core missing)"
+            "0.2.0-alpha (core missing)"
         }
         _uiState.update { it.copy(coreVersion = coreVersion) }
 
@@ -90,11 +100,51 @@ object AudioEngineController {
         updateConfig { DspConfig(englishUi = keepLang) }
     }
 
+    fun canStartExclusiveLoopback(): Boolean = ShizukuBridge.isPermissionGranted()
+
+    fun startExclusiveLoopback(context: Context, onFallbackToMediaProjection: () -> Unit) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        lastErrorZh = null
+        lastErrorEn = null
+        lastExclusiveError = null
+        pendingFallbackToMediaProjection = onFallbackToMediaProjection
+
+        val serviceIntent = Intent(ctx, CaptureService::class.java).apply {
+            action = CaptureService.ACTION_START_EXCLUSIVE
+        }
+        try {
+            ContextCompat.startForegroundService(ctx, serviceIntent)
+        } catch (_: Throwable) {
+            triggerFallbackToMediaProjection()
+        }
+    }
+
+    internal fun onExclusiveFallback(reason: String) {
+        lastExclusiveError = reason
+        _uiState.update { prev ->
+            prev.copy(
+                exclusiveLoopbackActive = false,
+                statusReasonZh = "独占路由失败 ($reason)，已切换内录",
+                statusReasonEn = "Exclusive failed ($reason); falling back"
+            )
+        }
+    }
+
+    internal fun triggerFallbackToMediaProjection() {
+        val callback = pendingFallbackToMediaProjection
+        pendingFallbackToMediaProjection = null
+        if (callback != null) {
+            mainHandler.post { callback() }
+        }
+    }
+
     fun startCapture(context: Context, resultCode: Int, resultData: Intent) {
         val ctx = context.applicationContext
         appContext = ctx
         lastErrorZh = null
         lastErrorEn = null
+        pendingFallbackToMediaProjection = null
 
         val serviceIntent = Intent(ctx, CaptureService::class.java).apply {
             action = CaptureService.ACTION_START
@@ -114,6 +164,7 @@ object AudioEngineController {
     fun stopCapture(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
+        pendingFallbackToMediaProjection = null
         CaptureService.releaseMutesNow()
         val stopIntent = Intent(ctx, CaptureService::class.java).apply {
             action = CaptureService.ACTION_STOP
@@ -127,6 +178,7 @@ object AudioEngineController {
         onServiceStateChanged(
             capturing = false,
             exclusionRestartNeeded = false,
+            exclusiveLoopbackActive = false,
             overrideReasonZh = "未启动",
             overrideReasonEn = "Stopped"
         )
@@ -146,6 +198,7 @@ object AudioEngineController {
             val (health, reasonZh, reasonEn) = evaluateHealth(
                 cfg = _config.value,
                 capturing = prev.capturing,
+                exclusiveLoopbackActive = prev.exclusiveLoopbackActive,
                 shizukuGranted = shizukuGranted,
                 dumpGranted = dumpGranted,
                 batteryUnrestricted = batteryUnrestricted,
@@ -229,6 +282,7 @@ object AudioEngineController {
     internal fun onServiceStateChanged(
         capturing: Boolean,
         exclusionRestartNeeded: Boolean,
+        exclusiveLoopbackActive: Boolean = false,
         overrideReasonZh: String? = null,
         overrideReasonEn: String? = null
     ) {
@@ -236,6 +290,7 @@ object AudioEngineController {
         if (capturing) {
             lastErrorZh = null
             lastErrorEn = null
+            pendingFallbackToMediaProjection = null
         }
         _uiState.update { prev ->
             val nextActive = if (capturing) prev.activeSessionsCount else 0
@@ -243,9 +298,11 @@ object AudioEngineController {
             val nextIn = if (capturing) prev.inPeakDb else -96f
             val nextOut = if (capturing) prev.outPeakDb else -96f
             val nextGr = if (capturing) prev.gr4aDb else 0f
+            val nextExclusive = if (capturing) exclusiveLoopbackActive else false
             val (health, zh, en) = evaluateHealth(
                 cfg = _config.value,
                 capturing = capturing,
+                exclusiveLoopbackActive = nextExclusive,
                 shizukuGranted = prev.shizukuGranted,
                 dumpGranted = prev.dumpGranted,
                 batteryUnrestricted = prev.batteryUnrestricted,
@@ -257,6 +314,7 @@ object AudioEngineController {
             prev.copy(
                 health = health,
                 capturing = capturing,
+                exclusiveLoopbackActive = nextExclusive,
                 activeSessionsCount = nextActive,
                 mutedSessionsCount = nextMuted,
                 inPeakDb = nextIn,
@@ -274,13 +332,15 @@ object AudioEngineController {
         inPeakDb: Float,
         outPeakDb: Float,
         gr4aDb: Float,
-        exclusionRestartNeeded: Boolean
+        exclusionRestartNeeded: Boolean,
+        exclusiveLoopbackActive: Boolean = _uiState.value.exclusiveLoopbackActive
     ) {
         this.exclusionRestartNeeded = exclusionRestartNeeded
         _uiState.update { prev ->
             val (health, zh, en) = evaluateHealth(
                 cfg = _config.value,
                 capturing = prev.capturing,
+                exclusiveLoopbackActive = exclusiveLoopbackActive,
                 shizukuGranted = prev.shizukuGranted,
                 dumpGranted = prev.dumpGranted,
                 batteryUnrestricted = prev.batteryUnrestricted,
@@ -291,6 +351,7 @@ object AudioEngineController {
             )
             prev.copy(
                 health = health,
+                exclusiveLoopbackActive = if (prev.capturing) exclusiveLoopbackActive else false,
                 activeSessionsCount = activeSessionsCount,
                 mutedSessionsCount = mutedSessionsCount,
                 inPeakDb = if (inPeakDb.isFinite()) inPeakDb else -96f,
@@ -309,6 +370,7 @@ object AudioEngineController {
             prev.copy(
                 health = HealthStatus.RED,
                 capturing = false,
+                exclusiveLoopbackActive = false,
                 activeSessionsCount = 0,
                 mutedSessionsCount = 0,
                 statusReasonZh = reasonZh,
@@ -329,6 +391,7 @@ object AudioEngineController {
     private fun evaluateHealth(
         cfg: DspConfig,
         capturing: Boolean,
+        exclusiveLoopbackActive: Boolean,
         shizukuGranted: Boolean,
         dumpGranted: Boolean,
         batteryUnrestricted: Boolean,
@@ -365,7 +428,7 @@ object AudioEngineController {
                 "Exclusion list changed; restart capture to apply"
             )
         }
-        if (!shizukuGranted && !dumpGranted) {
+        if (!exclusiveLoopbackActive && !shizukuGranted && !dumpGranted) {
             return Triple(
                 HealthStatus.ORANGE,
                 "缺少 Shizuku 或 DUMP 授权，原声可能双重叠加",
@@ -386,14 +449,23 @@ object AudioEngineController {
                 "Battery optimization active; may pause in background"
             )
         }
-        return if (cfg.oemCompatMode && oemDetected.isNotEmpty()) {
-            Triple(
+        return when {
+            exclusiveLoopbackActive && cfg.oemCompatMode && oemDetected.isNotEmpty() -> Triple(
+                HealthStatus.GREEN,
+                "独占路由运行中（兼容模式 -3.0 dBTP）",
+                "Exclusive loopback (Compat -3.0 dBTP)"
+            )
+            exclusiveLoopbackActive -> Triple(
+                HealthStatus.GREEN,
+                "独占路由运行中 · 0 ms 延迟",
+                "Exclusive loopback · 0 ms lag"
+            )
+            cfg.oemCompatMode && oemDetected.isNotEmpty() -> Triple(
                 HealthStatus.GREEN,
                 "正常运行（兼容模式 -3.0 dBTP）",
                 "Running (Compat Mode -3.0 dBTP)"
             )
-        } else {
-            Triple(
+            else -> Triple(
                 HealthStatus.GREEN,
                 "正常运行",
                 "Running"

@@ -18,11 +18,13 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -30,9 +32,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.phonevbass.MainActivity
 import com.phonevbass.model.DspConfig
+import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -105,6 +109,13 @@ class CaptureService : Service() {
     private var audioTrack: AudioTrack? = null
     private var usingPcm16Capture = false
     private var nativeHandle: Long = 0L
+
+    private var exclusiveMode = false
+    private var policyEngine: IAudioPolicyEngine? = null
+    private var pipeReadFd: ParcelFileDescriptor? = null
+    private var pipeReadStream: FileInputStream? = null
+    private val appDeathToken = Binder()
+    private val policyIpcExecutor = Executors.newSingleThreadExecutor()
 
     private val running = AtomicBoolean(false)
     private val cleanedUp = AtomicBoolean(false)
@@ -184,6 +195,18 @@ class CaptureService : Service() {
                 updateNotification(force = true)
                 return START_NOT_STICKY
             }
+            ACTION_START_EXCLUSIVE -> {
+                // Uses mediaPlayback FGS type — NO MediaProjection prompt or screen-cast icon!
+                startForegroundCompat(buildNotification(), useMediaProjection = false)
+                if (running.get() && exclusiveMode) {
+                    applyConfigInternal(AudioEngineController.config.value)
+                    updateNotification(force = false)
+                    return START_NOT_STICKY
+                }
+                cleanedUp.set(false)
+                startExclusivePipeline()
+                return START_NOT_STICKY
+            }
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -200,7 +223,7 @@ class CaptureService : Service() {
         }
 
         // Android 14+ STRICT ORDER: startForeground(mediaProjection) MUST run BEFORE getMediaProjection().
-        startForegroundCompat(buildNotification())
+        startForegroundCompat(buildNotification(), useMediaProjection = true)
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
             AudioEngineController.onServiceError(
@@ -256,7 +279,136 @@ class CaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun startExclusivePipeline() {
+        val cfg = AudioEngineController.config.value.clamped()
+        activeExcludedPackages = cfg.excludedPackages
+        exclusionRestartRequired = false
+        masterBypassed = !cfg.masterEnabled
+        exclusiveMode = true
+        audioAsleep.set(false)
+        wakeRequested.set(false)
+        trackPlaying.set(false)
+
+        if (!NativeDsp.isLoaded) {
+            fallbackToMediaProjection("ERR:native_dsp_missing")
+            return
+        }
+
+        val handle = try {
+            NativeDsp.nativeCreate(SAMPLE_RATE_F)
+        } catch (t: Throwable) {
+            fallbackToMediaProjection("ERR:native_create:${t.javaClass.simpleName}")
+            return
+        }
+        if (handle == 0L) {
+            fallbackToMediaProjection("ERR:native_handle_null")
+            return
+        }
+        nativeHandle = handle
+        pushConfigToNative(handle, cfg)
+
+        val track = createAudioTrack()
+        if (track == null) {
+            fallbackToMediaProjection("ERR:app_audio_track_init")
+            return
+        }
+        audioTrack = track
+
+        val pipe = try {
+            ParcelFileDescriptor.createPipe()
+        } catch (t: Throwable) {
+            fallbackToMediaProjection("ERR:create_pipe:${t.javaClass.simpleName}")
+            return
+        }
+        val readFd = pipe[0]
+        val writeFd = pipe[1]
+        pipeReadFd = readFd
+        pipeReadStream = FileInputStream(readFd.fileDescriptor)
+
+        val appUid = Process.myUid()
+        val excludedUids = resolveExcludedUids(cfg.excludedPackages).toIntArray()
+
+        ShizukuBridge.bindAudioPolicyService(this) { engine ->
+            if (cleanedUp.get()) {
+                try {
+                    writeFd.close()
+                } catch (_: Throwable) {
+                }
+                return@bindAudioPolicyService
+            }
+            if (engine == null) {
+                try {
+                    writeFd.close()
+                } catch (_: Throwable) {
+                }
+                Log.e(TAG, "Shizuku AudioPolicyUserService bind failed")
+                fallbackToMediaProjection("ERR:bind_failed")
+                return@bindAudioPolicyService
+            }
+            policyEngine = engine
+            policyIpcExecutor.execute {
+                val res = try {
+                    engine.startCapture(appUid, excludedUids, writeFd, appDeathToken)
+                } catch (t: Throwable) {
+                    "ERR:${t.javaClass.simpleName}:${t.message.orEmpty()}"
+                } finally {
+                    // Close host copy of write end so EOF triggers immediately if UserService dies.
+                    try {
+                        writeFd.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (cleanedUp.get()) return@execute
+                mainHandler.post {
+                    if (cleanedUp.get()) return@post
+                    if (res.startsWith("OK:")) {
+                        usingPcm16Capture = (res == "OK:PCM16")
+                        if (masterBypassed) {
+                            policyIpcExecutor.execute {
+                                try {
+                                    engine.setPolicyPaused(true)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                        running.set(true)
+                        val prefillTarget = AudioLoopMath.computePrefillFrames(track.bufferSizeInFrames, BLOCK_FRAMES)
+                        Log.i(
+                            TAG,
+                            "Exclusive pipe started: format=$res track(bufFrames=${track.bufferSizeInFrames}, perfMode=${track.performanceMode}, session=${track.audioSessionId}, prefill=$prefillTarget)"
+                        )
+                        AudioEngineController.onServiceStateChanged(
+                            capturing = true,
+                            exclusionRestartNeeded = false,
+                            exclusiveLoopbackActive = true
+                        )
+                        updateNotification(force = true)
+                        updateTelemetryTimer()
+
+                        val rt = Thread({ runAudioLoop() }, "PhoneVBass-RT")
+                        rtThread = rt
+                        rt.start()
+                    } else {
+                        Log.e(TAG, "Exclusive AudioPolicy failed: $res")
+                        fallbackToMediaProjection(res)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fallbackToMediaProjection(reason: String) {
+        AudioEngineController.onExclusiveFallback(reason)
+        stopLoopAndCleanup(
+            reasonZh = "独占路由失败 ($reason)，已切换内录",
+            reasonEn = "Exclusive failed ($reason); falling back"
+        )
+        AudioEngineController.triggerFallbackToMediaProjection()
+        stopSelf()
+    }
+
     private fun startPipeline(resultCode: Int, resultData: Intent) {
+        exclusiveMode = false
         val cfg = AudioEngineController.config.value.clamped()
         activeExcludedPackages = cfg.excludedPackages
         exclusionRestartRequired = false
@@ -333,7 +485,7 @@ class CaptureService : Service() {
         }
         audioTrack = track
 
-        val ht = HandlerThread("PhoneVBass-SessionSync", Process.THREAD_PRIORITY_BACKGROUND)
+        val ht = HandlerThread("PhoneVBass-SessionSync", Process.THREAD_PRIORITY_URGENT_AUDIO)
         ht.start()
         val handler = Handler(ht.looper)
         syncThread = ht
@@ -514,7 +666,16 @@ class CaptureService : Service() {
         val fadeView = fadeBuf.asFloatBuffer()
         val carryBytes = ByteArray(FRAME_BYTES_FLOAT)
         var carryCount = 0
-        val pcm16Buf = if (usingPcm16Capture) ShortArray(BLOCK_FRAMES * CHANNELS) else null
+        val pipeBytes = if (exclusiveMode) {
+            ByteArray(BLOCK_FRAMES * if (usingPcm16Capture) FRAME_BYTES_PCM16 else FRAME_BYTES_FLOAT)
+        } else {
+            null
+        }
+        val pcm16Buf = if (usingPcm16Capture && !exclusiveMode) {
+            ShortArray(BLOCK_FRAMES * CHANNELS)
+        } else {
+            null
+        }
 
         var silentFrames = 0
         var lastOutL = 0f
@@ -525,56 +686,110 @@ class CaptureService : Service() {
         var blocksSinceDiag = 0
 
         while (running.get()) {
-            val rec = audioRecord ?: break
             val trk = audioTrack ?: break
             val handle = nativeHandle
 
             val frames: Int
             var pcm16Peak = 0f
 
-            if (!usingPcm16Capture) {
-                directBuf.clear()
-                val maxReadBytes = directBuf.capacity() - carryCount
-                val readBytes = rec.read(directBuf, maxReadBytes, AudioRecord.READ_BLOCKING)
-                if (readBytes < 0) break
-                if (readBytes == 0) continue
-                if (carryCount > 0) {
-                    // Android AudioRecord.read(ByteBuffer) writes at byte 0; shift right only on rare odd reads.
-                    for (i in readBytes - 1 downTo 0) {
-                        directBuf.put(carryCount + i, directBuf.get(i))
-                    }
-                    for (i in 0 until carryCount) {
-                        directBuf.put(i, carryBytes[i])
-                    }
+            if (exclusiveMode) {
+                val stream = pipeReadStream ?: break
+                val buf = pipeBytes ?: break
+                val frameBytes = if (usingPcm16Capture) FRAME_BYTES_PCM16 else FRAME_BYTES_FLOAT
+                val maxRead = buf.size - carryCount
+                val readBytes = try {
+                    stream.read(buf, carryCount, maxRead)
+                } catch (_: Throwable) {
+                    -1
                 }
+                if (readBytes < 0) {
+                    if (running.get()) {
+                        Log.w(TAG, "Exclusive pipe EOF; stopping CaptureService")
+                    }
+                    break
+                }
+                if (readBytes == 0) continue
                 val totalBytes = carryCount + readBytes
-                val rem = totalBytes % FRAME_BYTES_FLOAT
+                val rem = totalBytes % frameBytes
                 if (rem != 0) {
                     val alignedBytes = totalBytes - rem
-                    Log.w(TAG, "Non-frame-aligned AudioRecord read: readBytes=$readBytes rem=$rem")
                     for (i in 0 until rem) {
-                        carryBytes[i] = directBuf.get(alignedBytes + i)
+                        carryBytes[i] = buf[alignedBytes + i]
                     }
                     carryCount = rem
                 } else {
                     carryCount = 0
                 }
-                frames = totalBytes / FRAME_BYTES_FLOAT
-            } else {
-                val sBuf = pcm16Buf ?: break
-                val readSamples = rec.read(sBuf, 0, sBuf.size, AudioRecord.READ_BLOCKING)
-                if (readSamples < 0) break
-                if (readSamples == 0) continue
-                frames = readSamples / CHANNELS
+                frames = totalBytes / frameBytes
                 if (frames <= 0) continue
-                val scale = 1.0f / 32768.0f
-                floatView.clear()
-                val totalSamples = frames * CHANNELS
-                for (i in 0 until totalSamples) {
-                    val v = sBuf[i].toFloat() * scale
-                    val av = abs(v)
-                    if (av > pcm16Peak) pcm16Peak = av
-                    floatView.put(i, v)
+                if (!usingPcm16Capture) {
+                    directBuf.clear()
+                    directBuf.put(buf, 0, frames * FRAME_BYTES_FLOAT)
+                } else {
+                    val scale = 1.0f / 32768.0f
+                    val totalSamples = frames * CHANNELS
+                    for (i in 0 until totalSamples) {
+                        val bi = i * 2
+                        val lo = buf[bi].toInt() and 0xFF
+                        val hi = buf[bi + 1].toInt()
+                        val sample = ((hi shl 8) or lo).toShort()
+                        val v = sample.toFloat() * scale
+                        val av = abs(v)
+                        if (av > pcm16Peak) pcm16Peak = av
+                        floatView.put(i, v)
+                    }
+                }
+                if (carryCount > 0) {
+                    for (i in 0 until carryCount) {
+                        buf[i] = carryBytes[i]
+                    }
+                }
+            } else {
+                val rec = audioRecord ?: break
+                if (!usingPcm16Capture) {
+                    directBuf.clear()
+                    val maxReadBytes = directBuf.capacity() - carryCount
+                    val readBytes = rec.read(directBuf, maxReadBytes, AudioRecord.READ_BLOCKING)
+                    if (readBytes < 0) break
+                    if (readBytes == 0) continue
+                    if (carryCount > 0) {
+                        // Android AudioRecord.read(ByteBuffer) writes at byte 0; shift right only on rare odd reads.
+                        for (i in readBytes - 1 downTo 0) {
+                            directBuf.put(carryCount + i, directBuf.get(i))
+                        }
+                        for (i in 0 until carryCount) {
+                            directBuf.put(i, carryBytes[i])
+                        }
+                    }
+                    val totalBytes = carryCount + readBytes
+                    val rem = totalBytes % FRAME_BYTES_FLOAT
+                    if (rem != 0) {
+                        val alignedBytes = totalBytes - rem
+                        Log.w(TAG, "Non-frame-aligned AudioRecord read: readBytes=$readBytes rem=$rem")
+                        for (i in 0 until rem) {
+                            carryBytes[i] = directBuf.get(alignedBytes + i)
+                        }
+                        carryCount = rem
+                    } else {
+                        carryCount = 0
+                    }
+                    frames = totalBytes / FRAME_BYTES_FLOAT
+                } else {
+                    val sBuf = pcm16Buf ?: break
+                    val readSamples = rec.read(sBuf, 0, sBuf.size, AudioRecord.READ_BLOCKING)
+                    if (readSamples < 0) break
+                    if (readSamples == 0) continue
+                    frames = readSamples / CHANNELS
+                    if (frames <= 0) continue
+                    val scale = 1.0f / 32768.0f
+                    floatView.clear()
+                    val totalSamples = frames * CHANNELS
+                    for (i in 0 until totalSamples) {
+                        val v = sBuf[i].toFloat() * scale
+                        val av = abs(v)
+                        if (av > pcm16Peak) pcm16Peak = av
+                        floatView.put(i, v)
+                    }
                 }
             }
 
@@ -608,6 +823,15 @@ class CaptureService : Service() {
                 silentFrames = 0
                 needFadeIn = true
                 prefillSilencePending = true
+                if (!wakeSignal && !exclusiveMode) {
+                    syncHandler?.post {
+                        val sync = sessionMuter?.syncSessions() ?: SessionMuter.SyncResult(0, 0, false)
+                        multichannelActive = sync.multichannelActive
+                        if (uiVisible.get()) {
+                            mainHandler.post { pushTelemetrySnapshot(sync) }
+                        }
+                    }
+                }
                 scheduleSanitySweepIfAwake()
             }
 
@@ -795,12 +1019,13 @@ class CaptureService : Service() {
             telemetryScratch[3] = 0f
         }
         AudioEngineController.onTelemetryUpdated(
-            activeSessionsCount = sync.activeSessionsCount,
-            mutedSessionsCount = sync.mutedSessionsCount,
+            activeSessionsCount = if (exclusiveMode) 0 else sync.activeSessionsCount,
+            mutedSessionsCount = if (exclusiveMode) 0 else sync.mutedSessionsCount,
             inPeakDb = telemetryScratch[0],
             outPeakDb = telemetryScratch[1],
             gr4aDb = telemetryScratch[2],
-            exclusionRestartNeeded = exclusionRestartRequired
+            exclusionRestartNeeded = exclusionRestartRequired,
+            exclusiveLoopbackActive = exclusiveMode
         )
     }
 
@@ -808,6 +1033,46 @@ class CaptureService : Service() {
         val cfg = rawConfig.clamped()
         val wasBypassed = masterBypassed
         masterBypassed = !cfg.masterEnabled
+
+        if (exclusiveMode) {
+            val engine = policyEngine
+            if (wasBypassed != masterBypassed && engine != null) {
+                val nowPaused = masterBypassed
+                policyIpcExecutor.execute {
+                    try {
+                        engine.setPolicyPaused(nowPaused)
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (nowPaused) {
+                    audioAsleep.set(true)
+                    trackPlaying.set(false)
+                    try {
+                        audioTrack?.pause()
+                        audioTrack?.flush()
+                    } catch (_: Throwable) {
+                    }
+                    val h = nativeHandle
+                    if (h != 0L && NativeDsp.isLoaded) {
+                        try {
+                            NativeDsp.nativeReset(h)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                } else {
+                    wakeRequested.set(true)
+                }
+            }
+            if (cfg.excludedPackages != activeExcludedPackages && running.get()) {
+                exclusionRestartRequired = true
+            }
+            val handle = nativeHandle
+            if (handle != 0L && NativeDsp.isLoaded) {
+                pushConfigToNative(handle, cfg)
+            }
+            updateNotification(force = false)
+            return
+        }
 
         val muter = sessionMuter
         muter?.setExcludedPackages(cfg.excludedPackages)
@@ -962,12 +1227,40 @@ class CaptureService : Service() {
         } catch (_: Throwable) {
         }
 
+        val pe = policyEngine
+        policyEngine = null
+        if (pe != null) {
+            try {
+                pe.stopCapture()
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            ShizukuBridge.unbindAudioPolicyService()
+        } catch (_: Throwable) {
+        }
+
+        val rs = pipeReadStream
+        pipeReadStream = null
+        try {
+            rs?.close()
+        } catch (_: Throwable) {
+        }
+        val rfd = pipeReadFd
+        pipeReadFd = null
+        try {
+            rfd?.close()
+        } catch (_: Throwable) {
+        }
+
+        exclusiveMode = false
         exclusionRestartRequired = false
         lastNotifState = ""
         lastNotifAtMs = 0L
         AudioEngineController.onServiceStateChanged(
             capturing = false,
             exclusionRestartNeeded = false,
+            exclusiveLoopbackActive = false,
             overrideReasonZh = reasonZh,
             overrideReasonEn = reasonEn
         )
@@ -1004,13 +1297,14 @@ class CaptureService : Service() {
         mgr.createNotificationChannel(channel)
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    private fun startForegroundCompat(notification: Notification, useMediaProjection: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val fgsType = if (useMediaProjection) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -1019,7 +1313,7 @@ class CaptureService : Service() {
     private fun updateNotification(force: Boolean = false) {
         if (!running.get()) return
         val cfg = AudioEngineController.config.value
-        val stateKey = "${running.get()}|$masterBypassed|${audioAsleep.get()}|${cfg.vbassEnabled}|${cfg.englishUi}"
+        val stateKey = "${running.get()}|$exclusiveMode|$masterBypassed|${audioAsleep.get()}|${cfg.vbassEnabled}|${cfg.englishUi}"
         val now = SystemClock.elapsedRealtime()
         if (!force && (stateKey == lastNotifState || now - lastNotifAtMs < NOTIF_MIN_INTERVAL_MS)) {
             return
@@ -1062,6 +1356,8 @@ class CaptureService : Service() {
         val text = when {
             paused && english -> "Paused (original audio bypassed)"
             paused -> "已暂停（原声直通）"
+            exclusiveMode && english -> "Exclusive loopback · 0 ms lag · ${cfg.cutoffHz.toInt()} Hz"
+            exclusiveMode -> "独占路由 · 0 ms 延迟 · 下潜 ${cfg.cutoffHz.toInt()} Hz"
             english -> "Processing global audio · ${cfg.cutoffHz.toInt()} Hz"
             else -> "正在处理全局音频 · 下潜 ${cfg.cutoffHz.toInt()} Hz"
         }
@@ -1087,6 +1383,7 @@ class CaptureService : Service() {
 
     companion object {
         const val ACTION_START = "com.phonevbass.action.START"
+        const val ACTION_START_EXCLUSIVE = "com.phonevbass.action.START_EXCLUSIVE"
         const val ACTION_STOP = "com.phonevbass.action.STOP"
         const val ACTION_TOGGLE_PAUSE = "com.phonevbass.action.TOGGLE_PAUSE"
         const val EXTRA_RESULT_CODE = "result_code"
@@ -1102,6 +1399,7 @@ class CaptureService : Service() {
         private const val FLOAT_BYTES = 4
         private const val FRAME_BYTES_FLOAT = CHANNELS * FLOAT_BYTES
         private const val SHORT_BYTES = 2
+        private const val FRAME_BYTES_PCM16 = CHANNELS * SHORT_BYTES
         private const val BLOCK_FRAMES = AudioLoopMath.BLOCK_FRAMES // 10.67 ms (93.75 wakeups/sec)
         private const val RECORD_BUFFER_FRAMES = 4096 // 85.3 ms cushion
         private const val TRACK_BUFFER_FRAMES = 4096 // 85.3 ms FAST-eligible jitter cushion
@@ -1133,6 +1431,19 @@ class CaptureService : Service() {
             try {
                 activeInstance?.sessionMuter?.setMuteEnabled(false)
                 activeInstance?.sessionMuter?.releaseAll()
+            } catch (_: Throwable) {
+            }
+            try {
+                val inst = activeInstance
+                val pe = inst?.policyEngine
+                if (inst != null && pe != null) {
+                    inst.policyIpcExecutor.execute {
+                        try {
+                            pe.stopCapture()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
             } catch (_: Throwable) {
             }
         }

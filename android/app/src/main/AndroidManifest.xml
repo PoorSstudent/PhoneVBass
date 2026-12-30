@@ -8,8 +8,9 @@
     <!-- Required for DynamicsProcessing audio effects -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
-    <!-- Android 14/15 foreground service for MediaProjection audio capture -->
+    <!-- Foreground service types: mediaPlayback (Shizuku AudioPolicy) & mediaProjection (fallback) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Android 13+ notification permission for foreground capture notification -->
@@ -70,7 +71,7 @@
             android:name=".audio.CaptureService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaPlayback|mediaProjection" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

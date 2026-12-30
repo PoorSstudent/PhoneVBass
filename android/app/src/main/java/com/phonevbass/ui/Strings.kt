@@ -9,8 +9,8 @@ fun tr(en: Boolean, zhText: String, enText: String): String = if (en) enText els
 
 object VbStrings {
     const val APP_NAME = "PhoneVBass"
-    const val APP_VERSION = "v0.1.3-alpha"
-    const val CORE_DISPLAY_VERSION = "PhoneVBass-DSP 0.1.3-alpha (v0.2.4 + Hybrid_O_N3 + SLS)"
+    const val APP_VERSION = "v0.2.0-alpha"
+    const val CORE_DISPLAY_VERSION = "PhoneVBass-DSP 0.1.4-alpha (v0.2.4 + Hybrid_O_N3 + SLS)"
     const val GITHUB_URL = "https://github.com/PoorSstudent/LaptopVBass"
     const val GITHUB_REPO = "PoorSstudent/LaptopVBass"
     const val ADB_DUMP_CMD = "adb shell pm grant com.phonevbass android.permission.DUMP"
@@ -35,22 +35,39 @@ object VbStrings {
 
     // Home Screen
     fun globalServiceTitle(en: Boolean) = tr(en, "全局虚拟低音", "Global Virtual Bass")
+    fun exclusiveBadge(en: Boolean) = tr(en, "独占路由 · 免录屏", "Exclusive · No Cast")
+    fun fallbackBadge(en: Boolean) = tr(en, "内录兼容模式", "Capture Fallback")
+    fun globalServiceExclusiveOn(en: Boolean) = tr(
+        en,
+        "独占路由模式 · 0ms 延迟（免录屏）",
+        "Exclusive Loopback · 0ms Lag (No Screen Cast)",
+    )
     fun globalServiceOn(en: Boolean, sessions: Int, muted: Int) = tr(
         en,
-        if (sessions > 0) "正在实时处理全局音频（已接管 $muted/$sessions 个播放会话）"
-        else "正在实时处理全局音频，播放音乐或视频即可生效",
-        if (sessions > 0) "Processing system audio ($muted/$sessions sessions muted)"
-        else "Processing system audio — play any music or video",
+        if (sessions > 0) "内录兼容模式（已接管 $muted/$sessions 个播放会话）"
+        else "内录兼容模式，播放音乐或视频即可生效",
+        if (sessions > 0) "Capture Fallback ($muted/$sessions sessions muted)"
+        else "Capture Fallback — play any music or video",
+    )
+    fun globalServiceExclusiveOff(en: Boolean) = tr(
+        en,
+        "Shizuku 已就绪：点击开启独占路由（免录屏弹窗，0ms 延迟）",
+        "Shizuku ready: tap to start exclusive loopback (no screen cast, 0ms lag)",
     )
     fun globalServiceOff(en: Boolean) = tr(
         en,
-        "点击开关启动免 Root 全局内录处理（首次需允许屏幕共享）",
-        "Toggle on to start rootless system capture (consent prompt on first start)",
+        "点击开关启动免 Root 全局处理（授 Shizuku 免录屏，否则回退内录）",
+        "Toggle on to start rootless audio (Shizuku = no cast, otherwise capture fallback)",
+    )
+    fun exclusiveSleepNote(en: Boolean) = tr(
+        en,
+        "无录屏弹窗、刷短视频 0ms 零延迟生效；静音 2.0 秒自动休眠省电",
+        "No screen-cast prompt, 0ms lag across short videos; auto-sleeps after 2.0s of silence",
     )
     fun capturePrivacySleepNote(en: Boolean) = tr(
         en,
-        "屏幕共享弹窗仅用于安卓免 Root 读取内部音频，绝不录制任何画面；静音 1.5 秒自动休眠省电",
-        "The screen-share prompt is only used by Android for rootless audio capture (zero video recorded); auto-sleeps after 1.5s of silence to save battery",
+        "屏幕共享弹窗仅用于安卓免 Root 读取内部音频，绝不录制任何画面；静音 2.0 秒自动休眠省电",
+        "The screen-share prompt is only used by Android for rootless audio capture (zero video recorded); auto-sleeps after 2.0s of silence to save battery",
     )
     fun vbassToggleTitle(en: Boolean) = tr(en, "虚拟低音合成", "Virtual Bass Synthesis")
     fun vbassToggleOn(en: Boolean) = tr(
@@ -169,6 +186,26 @@ object VbStrings {
     )
 
     fun setupWizardTitle(en: Boolean) = tr(en, "免 Root 全局音频设置向导", "Rootless Audio Setup Guide")
+    fun setupTier1Title(en: Boolean) = tr(
+        en,
+        "推荐：Shizuku 独占路由模式",
+        "Recommended: Shizuku Exclusive Loopback",
+    )
+    fun setupTier1Body(en: Boolean) = tr(
+        en,
+        "无录屏弹窗、刷短视频 0 ms 零延迟生效、支持所有 App（由 Shizuku 执行 AudioPolicy 纯回环路由）。",
+        "No screen-cast prompt, 0 ms lag across short videos, supports all apps via AudioPolicy pure loopback.",
+    )
+    fun setupTier2Title(en: Boolean) = tr(
+        en,
+        "备选：免 Shizuku 兼容内录模式",
+        "Fallback: No-Shizuku Capture Mode",
+    )
+    fun setupTier2Body(en: Boolean) = tr(
+        en,
+        "需录屏授权弹窗 + 一次性电脑 ADB DUMP 授权；若系统不支持独占路由将自动回退至此模式。",
+        "Requires screen-cast consent + one-time ADB DUMP grant; used automatically if exclusive loopback is unavailable.",
+    )
     fun shizukuStatusTitle(en: Boolean) = tr(en, "Shizuku 授权状态", "Shizuku Authorization")
     fun shizukuGranted(en: Boolean) = tr(en, "已连接并已授权（推荐）", "Connected & granted (recommended)")
     fun shizukuNotGranted(en: Boolean) = tr(en, "检测到 Shizuku，点击一键申请授权", "Shizuku detected — tap to authorize")
