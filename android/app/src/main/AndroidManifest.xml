@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Required for AudioPlaybackCapture (internal playback recording) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Required for DynamicsProcessing audio effects -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Android 14/15 foreground service for MediaProjection audio capture -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- Android 13+ notification permission for foreground capture notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Optional battery optimization whitelist prompt to prevent background freeze -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Optional ADB-granted permission (adb shell pm grant com.phonevbass android.permission.DUMP)
+         to discover third-party audio session IDs without Shizuku -->
+    <uses-permission
+        android:name="android.permission.DUMP"
+        tools:ignore="ProtectedPermissions" />
+
+    <queries>
+        <!-- Launchable user apps for the exclusion list picker -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- Shizuku manager app -->
+        <package android:name="moe.shizuku.privileged.api" />
+        <!-- Common OEM audio enhancement packages for conflict detection -->
+        <package android:name="com.oplus.audio.effectcenter" />
+        <package android:name="com.oplus.holoaudio" />
+        <package android:name="com.dolby.daxservice" />
+        <package android:name="com.dolby.daxappui" />
+        <package android:name="se.dirac.acs" />
+        <package android:name="com.miui.misound" />
+        <package android:name="com.dts.dtsxultra" />
+        <package android:name="com.dts.dtsx" />
+        <package android:name="com.sec.android.app.soundalive" />
+        <package android:name="com.huawei.sound" />
+        <package android:name="com.hihonor.sound" />
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:allowAudioPlaybackCapture="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PhoneVBass">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".audio.CaptureService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+
+</manifest>

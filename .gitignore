@@ -1,0 +1,30 @@
+# Build outputs and artifacts
+dist/
+rust-core/target/
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/app/release/
+android/app/src/main/jniLibs/**/*.so
+
+# Keep Gradle wrapper jar and launch scripts
+!android/gradle/wrapper/gradle-wrapper.jar
+!android/gradlew
+!android/gradlew.bat
+
+# Packages, signing keys, and logs
+*.apk
+*.aab
+*.jks
+*.keystore
+*.wav
+*.log
+*.iml
+*.hprof
+captures/
+
+# OS metadata
+.DS_Store
+Thumbs.db

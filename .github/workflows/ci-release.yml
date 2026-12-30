@@ -1,0 +1,139 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+
+      - name: Run Rust tests and DSP verification gates
+        working-directory: rust-core
+        run: |
+          cargo test --release
+          cargo run --release --bin dsp_verify
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK 35, Build-Tools 35.0.0, and NDK 27
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Cross-compile, strip, and verify Android DSP libraries
+        run: |
+          NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android29-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK_BIN/x86_64-linux-android29-clang"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          cargo build --manifest-path rust-core/Cargo.toml --release --lib --target aarch64-linux-android
+          cargo build --manifest-path rust-core/Cargo.toml --release --lib --target x86_64-linux-android
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/x86_64
+          cp rust-core/target/aarch64-linux-android/release/libphone_vbass.so android/app/src/main/jniLibs/arm64-v8a/
+          cp rust-core/target/x86_64-linux-android/release/libphone_vbass.so android/app/src/main/jniLibs/x86_64/
+
+          "$NDK_BIN/llvm-strip" --strip-unneeded android/app/src/main/jniLibs/arm64-v8a/libphone_vbass.so
+          "$NDK_BIN/llvm-strip" --strip-unneeded android/app/src/main/jniLibs/x86_64/libphone_vbass.so
+
+          for abi in arm64-v8a x86_64; do
+            so="android/app/src/main/jniLibs/$abi/libphone_vbass.so"
+            echo "=== Checking $abi ==="
+            "$NDK_BIN/llvm-readelf" -lW "$so" | grep "LOAD"
+            bad_align=$("$NDK_BIN/llvm-readelf" -lW "$so" | awk '/LOAD/{print $NF}' | grep -vE '^(0x4000|0x10000)$' || true)
+            if [ -n "$bad_align" ]; then
+              echo "ERROR: $so has non-16KB PT_LOAD alignment: $bad_align"
+              exit 1
+            fi
+            count=$("$NDK_BIN/llvm-nm" -D --defined-only "$so" | grep -c 'Java_com_phonevbass_audio_NativeDsp_' || true)
+            echo "JNI exports: $count"
+            if [ "$count" -ne 15 ]; then
+              echo "ERROR: expected 15 JNI exports in $so, found $count"
+              exit 1
+            fi
+          done
+
+      - name: Decode optional release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.PHONEVBASS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PHONEVBASS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PHONEVBASS_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PHONEVBASS_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            echo "PHONEVBASS_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "PHONEVBASS_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "PHONEVBASS_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "PHONEVBASS_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Release signing configured from repository secrets."
+          else
+            echo "No release keystore secret set; falling back to debug signing config."
+          fi
+
+      - name: Build Android release APK and run unit tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Verify APK 16 KB alignment and signature
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/apksigner" verify --print-certs "$APK"
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneVBass-android-release
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Package and publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          mkdir -p release_out
+          cp android/app/build/outputs/apk/release/app-release.apk "release_out/PhoneVBass-${TAG}-android.apk"
+          (cd release_out && sha256sum "PhoneVBass-${TAG}-android.apk" > SHA256SUMS.txt)
+          cat release_out/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_out/PhoneVBass-*.apk
+            release_out/SHA256SUMS.txt
